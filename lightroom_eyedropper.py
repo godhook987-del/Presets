@@ -91,14 +91,24 @@ def capture_lightroom_window(hwnd):
     shot = ImageGrab.grab(all_screens=True).convert("RGB")
     virtual_left = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
     virtual_top = user32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
-    box = (rect.left - virtual_left, rect.top - virtual_top,
-           rect.right - virtual_left, rect.bottom - virtual_top)
-    if (box[0] < 0 or box[1] < 0 or box[2] > shot.width or
-            box[3] > shot.height or box[2] <= box[0] or box[3] <= box[1]):
+    # GetWindowRect may include a few pixels of the invisible DWM resize
+    # border outside the physical desktop (for example -21,-19 at the top-left).
+    # Clip that border to the captured virtual desktop instead of rejecting an
+    # otherwise valid maximized Lightroom window.
+    raw_box = (rect.left - virtual_left, rect.top - virtual_top,
+               rect.right - virtual_left, rect.bottom - virtual_top)
+    box = (max(0, raw_box[0]), max(0, raw_box[1]),
+           min(shot.width, raw_box[2]), min(shot.height, raw_box[3]))
+    if box[2] <= box[0] or box[3] <= box[1]:
         raise RuntimeError(
-            f"Координаты окна Lightroom не совпадают со снимком экрана: {box}, "
+            f"Окно Lightroom не пересекается со снимком экрана: {raw_box}, "
             f"размер снимка {shot.width}×{shot.height}; клик отменён")
-    return shot.crop(box), rect
+    # Return the physical desktop coordinate of the crop's top-left corner.
+    # This is the correct origin for converting photo-local coordinates to
+    # SetCursorPos coordinates after clipping.
+    origin_x = virtual_left + box[0]
+    origin_y = virtual_top + box[1]
+    return shot.crop(box), rect, origin_x, origin_y
 
 
 def ensure_lightroom_foreground(hwnd):
@@ -227,7 +237,7 @@ def main():
     ensure_lightroom_foreground(hwnd)
 
     # Capture only after the UI has settled, and use the fresh window rectangle.
-    screen, rect = capture_lightroom_window(hwnd)
+    screen, rect, capture_origin_x, capture_origin_y = capture_lightroom_window(hwnd)
     x0, y0, x1, y1 = visible_photo_bounds(screen)
     photo = screen.crop((x0, y0, x1, y1))
     # Floors can look neutral despite reflected light; keep the existing upper
@@ -236,10 +246,10 @@ def main():
     if neutral is None:
         raise RuntimeError("На текущем фото не найден достаточно большой нейтральный участок без пересвета")
     px, py = neutral["point"]
-    screen_x = round(rect.left + x0 + px * max(1, photo.width - 1))
-    screen_y = round(rect.top + y0 + py * max(1, photo.height - 1))
-    photo_left, photo_top = rect.left + x0, rect.top + y0
-    photo_right, photo_bottom = rect.left + x1, rect.top + y1
+    screen_x = round(capture_origin_x + x0 + px * max(1, photo.width - 1))
+    screen_y = round(capture_origin_y + y0 + py * max(1, photo.height - 1))
+    photo_left, photo_top = capture_origin_x + x0, capture_origin_y + y0
+    photo_right, photo_bottom = capture_origin_x + x1, capture_origin_y + y1
     if not (photo_left <= screen_x < photo_right and
             photo_top <= screen_y < photo_bottom):
         raise RuntimeError("Рассчитанная точка вне фото Lightroom; клик отменён")

@@ -31,6 +31,11 @@ user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 user32.SetCursorPos.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
 user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
                                wintypes.DWORD, ctypes.c_size_t]
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
@@ -71,6 +76,38 @@ def find_lightroom_window():
     if len(found) != 1:
         raise RuntimeError(f"Ожидалось одно окно Lightroom Classic, найдено: {len(found)}")
     return found[0]
+
+
+def capture_lightroom_window(hwnd):
+    """Capture the current window using physical virtual-desktop coordinates.
+
+    ImageGrab(all_screens=True) includes monitors left/above the primary display.
+    GetWindowRect uses screen coordinates, so translate by the virtual-screen origin
+    before cropping. Re-read the rect for every capture because Develop can relayout.
+    """
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise RuntimeError("Не удалось получить координаты окна Lightroom")
+    shot = ImageGrab.grab(all_screens=True).convert("RGB")
+    virtual_left = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    virtual_top = user32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+    box = (rect.left - virtual_left, rect.top - virtual_top,
+           rect.right - virtual_left, rect.bottom - virtual_top)
+    if (box[0] < 0 or box[1] < 0 or box[2] > shot.width or
+            box[3] > shot.height or box[2] <= box[0] or box[3] <= box[1]):
+        raise RuntimeError(
+            f"Координаты окна Lightroom не совпадают со снимком экрана: {box}, "
+            f"размер снимка {shot.width}×{shot.height}; клик отменён")
+    return shot.crop(box), rect
+
+
+def ensure_lightroom_foreground(hwnd):
+    """Do not send keyboard or mouse input to another foreground application."""
+    if user32.GetForegroundWindow() != hwnd:
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.25)
+    if user32.GetForegroundWindow() != hwnd:
+        raise RuntimeError("Окно Lightroom не стало активным; клик отменён")
 
 
 def center_run(rgb_line, background, center, min_length, threshold=28):
@@ -152,9 +189,17 @@ def click_key(vk):
 def mouse_click(x, y):
     if not user32.SetCursorPos(int(x), int(y)):
         raise RuntimeError("Не удалось переместить указатель к точке на фото")
-    time.sleep(0.12)
-    user32.mouse_event(0x0002, 0, 0, 0, 0)
-    user32.mouse_event(0x0004, 0, 0, 0, 0)
+    time.sleep(0.15)
+    point = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        raise RuntimeError("Не удалось проверить положение указателя; клик отменён")
+    if (point.x, point.y) != (int(x), int(y)):
+        raise RuntimeError(
+            f"Указатель оказался в ({point.x}, {point.y}), "
+            f"ожидалось ({int(x)}, {int(y)}); клик отменён")
+    user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+    time.sleep(0.06)
+    user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
 
 
 def main():
@@ -169,38 +214,50 @@ def main():
     dpi_aware()
     hwnd, title, left, top, right, bottom = find_lightroom_window()
     user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    user32.SetForegroundWindow(hwnd)
-    time.sleep(0.8)
-    rect = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(rect))
-    box = (rect.left, rect.top, rect.right, rect.bottom)
-    shot = ImageGrab.grab(all_screens=True).convert("RGB")
-    screen = shot.crop(box)
+    ensure_lightroom_foreground(hwnd)
 
+    # Switch to Develop and activate the WB Selector BEFORE measuring the photo.
+    # Both actions can change the central workspace layout; old coordinates must
+    # never be reused after a module/tool transition.
+    click_key(0x44)  # D: Develop
+    time.sleep(0.9)
+    ensure_lightroom_foreground(hwnd)
+    click_key(0x57)  # W: White Balance Selector
+    time.sleep(0.45)
+    ensure_lightroom_foreground(hwnd)
+
+    # Capture only after the UI has settled, and use the fresh window rectangle.
+    screen, rect = capture_lightroom_window(hwnd)
     x0, y0, x1, y1 = visible_photo_bounds(screen)
     photo = screen.crop((x0, y0, x1, y1))
-    # Floors often occupy most of the lower half and may look neutral in a
-    # rendered preview despite picking up reflected light. Restrict selection
-    # to the upper 55% of the full fitted frame; fail closed if no patch exists.
+    # Floors can look neutral despite reflected light; keep the existing upper
+    # 55% selection rule unchanged.
     neutral = wb_agent.measure_neutral(photo, max_y_ratio=0.55)
     if neutral is None:
         raise RuntimeError("На текущем фото не найден достаточно большой нейтральный участок без пересвета")
     px, py = neutral["point"]
     screen_x = round(rect.left + x0 + px * max(1, photo.width - 1))
     screen_y = round(rect.top + y0 + py * max(1, photo.height - 1))
-    if not (rect.left + x0 <= screen_x < rect.left + x1 and
-            rect.top + y0 <= screen_y < rect.top + y1):
+    photo_left, photo_top = rect.left + x0, rect.top + y0
+    photo_right, photo_bottom = rect.left + x1, rect.top + y1
+    if not (photo_left <= screen_x < photo_right and
+            photo_top <= screen_y < photo_bottom):
         raise RuntimeError("Рассчитанная точка вне фото Lightroom; клик отменён")
+
+    # Recheck foreground and bounds immediately before injecting the click.
+    ensure_lightroom_foreground(hwnd)
+    current_rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(current_rect)):
+        raise RuntimeError("Не удалось повторно проверить окно Lightroom; клик отменён")
+    if not (current_rect.left <= screen_x < current_rect.right and
+            current_rect.top <= screen_y < current_rect.bottom):
+        raise RuntimeError("Окно Lightroom переместилось после снимка; клик отменён")
 
     print(f"Фото на экране: {photo.width}×{photo.height}")
     print(f"Нейтральная точка: {px:.3f}, {py:.3f} ({neutral['coverage']:.1%} покрытие)")
-    # D opens the selected photo in Develop; W activates the WB Selector there.
-    click_key(0x44)
-    time.sleep(0.7)
-    click_key(0x57)
-    time.sleep(0.25)
+    print(f"Координаты клика: ({screen_x}, {screen_y})")
     mouse_click(screen_x, screen_y)
-    print("Пипетка Lightroom нажата в найденной точке.")
+    print("Команда клика отправлена в Lightroom. Проверь, что пипетка приняла точку.")
 
 
 if __name__ == "__main__":

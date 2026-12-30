@@ -11,7 +11,7 @@ from pathlib import Path
 
 try:
     import numpy as np
-    from PIL import Image, ImageGrab
+    from PIL import Image, ImageDraw, ImageGrab
 except ImportError as exc:
     raise SystemExit(f"Нужны NumPy и Pillow для пипетки Lightroom: {exc}")
 
@@ -216,6 +216,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("folder", type=Path, help="Папка с RAW, открытыми в Lightroom")
     ap.add_argument("--recursive", action="store_true")
+    ap.add_argument("--diagnostic", action="store_true",
+                    help="Save an annotated screenshot and do not click")
     args = ap.parse_args()
     folder = args.folder.expanduser().resolve()
     if not folder.is_dir():
@@ -266,6 +268,32 @@ def main():
     print(f"Фото на экране: {photo.width}×{photo.height}")
     print(f"Нейтральная точка: {px:.3f}, {py:.3f} ({neutral['coverage']:.1%} покрытие)")
     print(f"Координаты клика: ({screen_x}, {screen_y})")
+    if args.diagnostic:
+        # Draw in the captured-window coordinate system. No mouse movement or click
+        # is performed in diagnostic mode, so the image shows exactly what the
+        # detector saw before any interaction with Lightroom.
+        annotated = screen.copy()
+        draw = ImageDraw.Draw(annotated)
+        local_x = screen_x - capture_origin_x
+        local_y = screen_y - capture_origin_y
+        draw.rectangle((x0, y0, x1 - 1, y1 - 1), outline=(0, 220, 80), width=4)
+        radius = 14
+        draw.ellipse((local_x - radius, local_y - radius,
+                      local_x + radius, local_y + radius),
+                     outline=(255, 40, 40), width=4)
+        draw.line((local_x - 28, local_y, local_x + 28, local_y),
+                  fill=(255, 40, 40), width=3)
+        draw.line((local_x, local_y - 28, local_x, local_y + 28),
+                  fill=(255, 40, 40), width=3)
+        output = folder / "lightroom_eyedropper_diagnostic.png"
+        annotated.save(output)
+        print(f"Окно Lightroom: ({rect.left}, {rect.top})–({rect.right}, {rect.bottom})")
+        print(f"Начало снимка экрана: ({capture_origin_x}, {capture_origin_y})")
+        print(f"Границы фото в снимке: ({x0}, {y0})–({x1}, {y1})")
+        print(f"Точка на снимке окна: ({local_x}, {local_y})")
+        print(f"Диагностический снимок сохранён: {output}")
+        print("РЕЖИМ ДИАГНОСТИКИ: клик не выполнялся.")
+        return
     mouse_click(screen_x, screen_y)
     print("Команда клика отправлена в Lightroom. Проверь, что пипетка приняла точку.")
 

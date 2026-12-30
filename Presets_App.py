@@ -177,7 +177,7 @@ class App:
                               ("Применить", lambda: self.start("apply"), True),
                               ("Отменить", lambda: self.start("restore"), False),
                               ("Учить свет", self.learn, False),
-                              ("Пипетка Lightroom", self.pick_lightroom, False)))
+                              ("Диагностика пипетки", self.pick_lightroom, False)))
 
         def switch(*args):
             if self.more_open.get():
@@ -191,7 +191,7 @@ class App:
         folder = self.get_folder()
         if not folder:
             return
-        args = ["lightroom_eyedropper.py", folder]
+        args = ["lightroom_eyedropper.py", folder, "--diagnostic"]
         if self.recursive.get():
             args.append("--recursive")
         self.launch([("Пипетка Lightroom", args)])
